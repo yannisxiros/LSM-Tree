@@ -1,8 +1,8 @@
 # add_module(<name> [DEPENDS <targets>...])
 #
 # Defines a module library from the conventional layout:
-#   <module>/include/<Area>/X.hpp   public headers, included as <Area/X.hpp>
-#   <module>/src/<Area>/X.cpp       sources (private headers may live here too)
+#   <module>/include/X.hpp          public headers, included as <X.hpp>
+#   <module>/src/X.cpp              sources (private headers may live here too)
 #   <module>/tests/CMakeLists.txt   optional, added when tests are enabled
 #
 # Sources are globbed; CONFIGURE_DEPENDS makes the build notice new files.

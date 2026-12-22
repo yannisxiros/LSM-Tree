@@ -1,20 +1,15 @@
 #pragma once
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <Engine/Iterator.hpp>
-#include <Util/Status.hpp>
+#include <Iterator.hpp>
+#include <Status.hpp>
+#include <Types.hpp>
 
 namespace  lsm {
-
-using SeqNum = uint64_t;
-
-// type of action
-enum class Type : uint8_t { PUT = 0, DELETE = 1 };
 
 // all or nothing semantics
 struct OpBatch{

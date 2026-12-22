@@ -28,5 +28,6 @@ endif()
 
 # Modules, in dependency order. Add each new module here.
 add_subdirectory(common)
+add_subdirectory(memtable)
 add_subdirectory(engine)
 add_subdirectory(bench)

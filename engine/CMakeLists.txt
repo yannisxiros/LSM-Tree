@@ -1,1 +1,1 @@
-add_module(engine DEPENDS common)
+add_module(engine DEPENDS common memtable)
