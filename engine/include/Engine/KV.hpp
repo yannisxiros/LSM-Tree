@@ -6,33 +6,36 @@
 #include <string_view>
 #include <vector>
 
+#include <Engine/Iterator.hpp>
 #include <Util/Status.hpp>
 
 namespace  lsm {
 
 using SeqNum = uint64_t;
 
+// type of action
+enum class Type : uint8_t { PUT = 0, DELETE = 1 };
+
 // all or nothing semantics
 struct OpBatch{
-    enum class Operation {PUT, DELETE};
     struct Op {
-        Operation _op;
+        Type _op;
         std::string key;
         std::string val;
     };
     std::vector<Op> _batch;
 
-    void Put(std::string_view key, std::string_view value) {_batch.push_back({Operation::PUT, std::string(key), std::string(value)});}
-    void Delete(std::string_view key) {_batch.push_back({Operation::DELETE, std::string(key), {}});}
+    void Put(std::string_view key, std::string_view value) {_batch.push_back({Type::PUT, std::string(key), std::string(value)});}
+    void Delete(std::string_view key) {_batch.push_back({Type::DELETE, std::string(key), {}});}
 };
 
 class Snapshot{
 public:
+    virtual ~Snapshot() = default;
     virtual SeqNum seq() const = 0;
 
 protected:
     Snapshot() = default;
-    virtual ~Snapshot() = default; // deleted only via impl
     // the nasties:
     Snapshot(const Snapshot&) = delete;
     Snapshot& operator=(const Snapshot&) = delete;
@@ -46,8 +49,8 @@ class KV {
   virtual Status Delete(std::string_view key) = 0;
   virtual Status Write(const OpBatch& batch) = 0;
   virtual Status Get(std::string_view key, std::optional<std::string>* value, const Snapshot* snapshot = nullptr) = 0;
-  virtual Snapshot* snapshot() = 0;
-  virtual Status releaseSnapshot(Snapshot*) = 0;
+  virtual std::unique_ptr<const Snapshot> GetSnapshot() = 0;
+  virtual std::unique_ptr<Iterator> NewIterator(const Snapshot* snapshot = nullptr) = 0;
 };
 
 }

@@ -11,10 +11,13 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace lsm {
 namespace {
+
+using Entries = std::vector<std::pair<std::string, std::string>>;
 
 bool Ok(const Status& s)
 {
@@ -31,6 +34,23 @@ class ReferenceKVTest : public ::testing::Test {
     }
 
     SeqNum CurrentSeq() { return kv_.GetSnapshot()->seq(); }
+
+    // Copies out everything from the iterator's current position to the end.
+    static Entries Drain(Iterator& it)
+    {
+        Entries out;
+        for (; it.Valid(); it.Next())
+            out.emplace_back(it.key(), it.value());
+        EXPECT_TRUE(Ok(it.status()));
+        return out;
+    }
+
+    Entries Scan(const Snapshot* snapshot = nullptr)
+    {
+        auto it = kv_.NewIterator(snapshot);
+        it->SeekToFirst();
+        return Drain(*it);
+    }
 
     refLSM kv_;
 };
@@ -283,6 +303,195 @@ TEST_F(ReferenceKVTest, ReleasingOneSnapshotDoesNotAffectOthers)
     EXPECT_EQ(Get("a", s2.get()), "2");
 }
 
+// ---- Iterators --------------------------------------------------------------
+
+TEST_F(ReferenceKVTest, IteratorOnEmptyStore)
+{
+    auto it = kv_.NewIterator();
+    EXPECT_FALSE(it->Valid());
+    it->SeekToFirst();
+    EXPECT_FALSE(it->Valid());
+    it->Seek("a");
+    EXPECT_FALSE(it->Valid());
+    EXPECT_TRUE(Ok(it->status()));
+}
+
+TEST_F(ReferenceKVTest, IteratorStartsUnpositioned)
+{
+    kv_.Put("a", "1");
+    auto it = kv_.NewIterator();
+    EXPECT_FALSE(it->Valid());  // not positioned until a seek
+    it->SeekToFirst();
+    EXPECT_TRUE(it->Valid());
+}
+
+TEST_F(ReferenceKVTest, IteratorYieldsLiveKeysInOrder)
+{
+    kv_.Put("c", "3");
+    kv_.Put("a", "1");
+    kv_.Put("d", "old");
+    kv_.Put("b", "2");
+    kv_.Delete("c");
+    kv_.Put("d", "4");
+    kv_.Delete("never-inserted");
+
+    EXPECT_EQ(Scan(), (Entries{{"a", "1"}, {"b", "2"}, {"d", "4"}}));
+}
+
+TEST_F(ReferenceKVTest, IteratorShowsReinsertedKey)
+{
+    kv_.Put("a", "1");
+    kv_.Delete("a");
+    kv_.Put("a", "2");
+    EXPECT_EQ(Scan(), (Entries{{"a", "2"}}));
+}
+
+TEST_F(ReferenceKVTest, IteratorShowsEmptyValues)
+{
+    kv_.Put("a", "");
+    EXPECT_EQ(Scan(), (Entries{{"a", ""}}));
+}
+
+TEST_F(ReferenceKVTest, IteratorSeek)
+{
+    kv_.Put("b", "2");
+    kv_.Put("d", "4");
+    kv_.Put("f", "6");
+    kv_.Put("e", "5");
+    kv_.Delete("e");
+    auto it = kv_.NewIterator();
+
+    it->Seek("d");  // existing key
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), "d");
+    EXPECT_EQ(it->value(), "4");
+
+    it->Seek("c");  // between two keys
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), "d");
+
+    it->Seek("e");  // a deleted key: lands on the next live one
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), "f");
+
+    it->Seek("a");  // before the first key
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), "b");
+
+    it->Seek("g");  // past the last key
+    EXPECT_FALSE(it->Valid());
+
+    it->Seek("");  // the empty string sorts before every key
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), "b");
+}
+
+TEST_F(ReferenceKVTest, IteratorSeekThenNextWalksTheRest)
+{
+    for (const char* k : {"a", "b", "c", "d"})
+        kv_.Put(k, k);
+    auto it = kv_.NewIterator();
+    it->Seek("b");
+    EXPECT_EQ(Drain(*it), (Entries{{"b", "b"}, {"c", "c"}, {"d", "d"}}));
+
+    it->SeekToFirst();  // seeking again after reaching the end restarts
+    EXPECT_EQ(Drain(*it).size(), 4u);
+}
+
+TEST_F(ReferenceKVTest, IteratorKeysInByteOrder)
+{
+    using namespace std::string_literals;
+    const std::string high = "\x80"s;
+    kv_.Put("b", "4");
+    kv_.Put(high, "5");
+    kv_.Put("a\x01"s, "3");
+    kv_.Put("a\0"s, "2");
+    kv_.Put("a", "1");
+
+    // Bytes compare as unsigned: 0x80 sorts after 'b'.
+    EXPECT_EQ(Scan(), (Entries{{"a", "1"}, {"a\0"s, "2"}, {"a\x01"s, "3"}, {"b", "4"}, {high, "5"}}));
+}
+
+TEST_F(ReferenceKVTest, IteratorIgnoresLaterWrites)
+{
+    kv_.Put("a", "1");
+    kv_.Put("b", "2");
+    auto it = kv_.NewIterator();  // reads at the latest seq at creation
+
+    kv_.Put("a", "changed");
+    kv_.Delete("b");
+    kv_.Put("c", "3");
+
+    it->SeekToFirst();
+    EXPECT_EQ(Drain(*it), (Entries{{"a", "1"}, {"b", "2"}}));
+    EXPECT_EQ(Scan(), (Entries{{"a", "changed"}, {"c", "3"}}));
+}
+
+TEST_F(ReferenceKVTest, IteratorAtSnapshot)
+{
+    kv_.Put("a", "1");
+    kv_.Put("b", "2");
+    kv_.Delete("gone");
+    auto s = kv_.GetSnapshot();
+
+    kv_.Put("a", "changed");
+    kv_.Delete("b");
+    kv_.Put("c", "3");
+
+    // Created after the writes, but reads at s.
+    EXPECT_EQ(Scan(s.get()), (Entries{{"a", "1"}, {"b", "2"}}));
+}
+
+TEST_F(ReferenceKVTest, IteratorAtSnapshotOfEmptyStore)
+{
+    auto s = kv_.GetSnapshot();
+    kv_.Put("a", "1");
+    EXPECT_TRUE(Scan(s.get()).empty());
+}
+
+TEST_F(ReferenceKVTest, IteratorOutlivesItsSnapshot)
+{
+    kv_.Put("a", "1");
+    auto s = kv_.GetSnapshot();
+    auto it = kv_.NewIterator(s.get());
+    kv_.Put("a", "2");
+    s.reset();  // releasing the snapshot must not change what the iterator sees
+
+    it->SeekToFirst();
+    EXPECT_EQ(Drain(*it), (Entries{{"a", "1"}}));
+}
+
+TEST_F(ReferenceKVTest, IteratorAgreesWithGet)
+{
+    // Random puts and deletes over a small key space; at several snapshots, the
+    // iterator must list exactly the keys Get finds, with the same values.
+    std::mt19937 rng(7);
+    std::uniform_int_distribution<int> key_dist(0, 30);
+    std::uniform_int_distribution<int> op_dist(0, 2);  // 2 in 3 puts
+    std::vector<std::unique_ptr<const Snapshot>> snaps;
+    for (int i = 0; i < 500; ++i) {
+        const std::string key = "k" + std::to_string(key_dist(rng));
+        if (op_dist(rng) == 0)
+            kv_.Delete(key);
+        else
+            kv_.Put(key, std::to_string(i));
+        if (i % 50 == 0)
+            snaps.push_back(kv_.GetSnapshot());
+    }
+    snaps.push_back(nullptr);  // and the latest state
+
+    for (const auto& s : snaps) {
+        Entries expected;
+        for (int k = 0; k <= 30; ++k) {  // "k0", "k1", "k10", ... : sort to match byte order
+            const std::string key = "k" + std::to_string(k);
+            if (auto v = Get(key, s.get()))
+                expected.emplace_back(key, *v);
+        }
+        std::sort(expected.begin(), expected.end());
+        EXPECT_EQ(Scan(s.get()), expected) << "at seq " << (s ? s->seq() : CurrentSeq());
+    }
+}
+
 // ---- Concurrency ------------------------------------------------------------
 
 // 8 writers each write 10,000 keys of their own, in order, through batches of
@@ -366,6 +575,59 @@ TEST_F(ReferenceKVTest, ConcurrentWritersAndSnapshotReaders)
     for (int w = 0; w < kWriters; ++w)
         for (int i = 0; i < kKeysPerWriter; ++i)
             ASSERT_EQ(Get(key_of(w, i)), std::to_string(i)) << key_of(w, i);
+}
+
+// Iterators step through the live store one move at a time, so a writer can change
+// the map between steps: overwriting and deleting keys the iterator hasn't reached,
+// and inserting new keys right next to them. Each iterator must still see exactly
+// the state at its creation.
+TEST_F(ReferenceKVTest, IteratorsWalkWhileWritersWrite)
+{
+    constexpr int kKeys = 2'000;
+    constexpr int kReaders = 4;
+    auto key_of = [](int i) {
+        std::string digits = std::to_string(i);
+        return "k" + std::string(5 - digits.size(), '0') + digits;  // fixed width: byte order = numeric order
+    };
+
+    Entries original;
+    for (int i = 0; i < kKeys; ++i) {
+        kv_.Put(key_of(i), std::to_string(i));
+        original.emplace_back(key_of(i), std::to_string(i));
+    }
+
+    std::vector<std::unique_ptr<Iterator>> iters;
+    for (int r = 0; r < kReaders; ++r)
+        iters.push_back(kv_.NewIterator());
+
+    std::atomic<bool> all_ok{true};
+    std::thread writer([&] {
+        for (int round = 0; round < 3; ++round) {
+            for (int i = 0; i < kKeys; ++i) {
+                kv_.Put(key_of(i), "changed");
+                kv_.Put(key_of(i) + "+", "new");  // a new key sorting right after key i
+                if (i % 3 == 0)
+                    kv_.Delete(key_of(i));
+            }
+        }
+    });
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < kReaders; ++r) {
+        readers.emplace_back([&, r] {
+            Iterator& it = *iters[static_cast<size_t>(r)];
+            Entries seen;
+            for (it.SeekToFirst(); it.Valid(); it.Next())
+                seen.emplace_back(it.key(), it.value());
+            if (seen != original)
+                all_ok = false;
+        });
+    }
+
+    writer.join();
+    for (auto& t : readers)
+        t.join();
+    EXPECT_TRUE(all_ok);
 }
 
 }
